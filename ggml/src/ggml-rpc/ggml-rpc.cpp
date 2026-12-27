@@ -473,7 +473,18 @@ struct rpc_reader {
     bool empty() const { return left == 0; }
 };
 
+static bool rpc_use_gather() {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_RPC_GATHER");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
+    if (!rpc_use_gather()) {
+        return sock->send_data(&msg_size, sizeof(msg_size)) && sock->send_data(msg, msg_size) && sock->flush();
+    }
     const send_buffer_t bufs[] = {
         {&msg_size, sizeof(msg_size)},
         {  const_cast<void *>(msg), msg_size}
@@ -532,6 +543,13 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
 static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
     uint8_t cmd_byte = cmd;
     size_t request_size = input_size + payload_size;
+    if (!rpc_use_gather()) {
+        return sock->send_data(&cmd_byte, sizeof(cmd_byte)) &&
+               sock->send_data(&request_size, sizeof(request_size)) &&
+               sock->send_data(input, input_size) &&
+               (payload_size == 0 || sock->send_data(payload, payload_size)) &&
+               sock->flush();
+    }
     const send_buffer_t bufs[] = {
         {&cmd_byte, sizeof(cmd_byte)},
         {&request_size, sizeof(request_size)},
@@ -657,6 +675,106 @@ private:
     std::queue<T> queue;
     std::mutex mutex;
     std::condition_variable cvar;
+};
+
+// One profile per connection. Only wire commands advance the sequence.
+struct rpc_profile {
+    using clock = std::chrono::steady_clock;
+    using time_point = clock::time_point;
+
+    struct sample {
+        size_t   seq;
+        uint32_t device;
+        uint64_t uid;
+        size_t   set_bytes;
+        size_t   get_bytes;
+        int64_t  elapsed_ns;
+        int64_t  compute_ns;
+    };
+
+    explicit rpc_profile(bool server) : server(server) {
+        if (enabled()) {
+            samples.reserve(4096);
+        }
+    }
+
+    static bool enabled() { return !filename.empty(); }
+
+    void command(rpc_cmd cmd) {
+        if (cmd == RPC_CMD_GRAPH_RECOMPUTE) {
+            ++seq;
+            pending = previous == RPC_CMD_SET_TENSOR;
+        } else if (cmd != RPC_CMD_GET_TENSOR || previous != RPC_CMD_GRAPH_RECOMPUTE) {
+            pending = false;
+        }
+        previous = cmd;
+    }
+
+    void graph(const rpc_msg_graph_recompute_req & req) {
+        device = req.device;
+        uid = req.uid;
+    }
+
+    void finish(time_point end, size_t get_bytes) {
+        if (pending) {
+            samples.push_back({ seq, device, uid, set_bytes, get_bytes, ns(end - start), ns(compute) });
+            pending = false;
+        }
+    }
+
+    ~rpc_profile() {
+        if (seq != samples.size()) {
+            LOG_WARN("RPC profile: discarded %zu of %zu recomputes\n", seq - samples.size(), seq);
+        }
+        if (samples.empty()) {
+            return;
+        }
+        // Hold the file lock only when the connection closes.
+        static std::mutex file_mutex;
+        static size_t connection = 0;
+        std::lock_guard<std::mutex> lock(file_mutex);
+        std::ofstream out(filename, std::ios::app | std::ios::ate);
+        if (out.tellp() == 0) {
+            out << "connection,seq,device,graph_uid,"
+                << (server ? "compute_ns,server_ns" : "set_bytes,get_bytes,total_ns") << ",gather\n";
+        }
+        ++connection;
+        for (const auto & s : samples) {
+            out << connection << ',' << s.seq << ',' << s.device << ',' << s.uid << ',';
+            if (server) {
+                out << s.compute_ns;
+            } else {
+                out << s.set_bytes << ',' << s.get_bytes;
+            }
+            out << ',' << s.elapsed_ns << ',' << int(rpc_use_gather()) << '\n';
+        }
+        out.close();
+        if (!out) {
+            LOG_ERROR("Failed to write RPC profile to %s\n", filename.c_str());
+        }
+    }
+
+    time_point      start;
+    clock::duration compute = {};
+    size_t          set_bytes = 0;
+
+private:
+    static int64_t ns(clock::duration d) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(d).count();
+    }
+
+    inline static const std::string filename = [] {
+        const char * path = std::getenv("GGML_RPC_PROFILE");
+        return std::string(path ? path : "");
+    }();
+
+    bool                server;
+    std::vector<sample> samples;
+    rpc_cmd             previous = RPC_CMD_NONE;
+    bool                pending = false;
+    size_t              seq = 0;
+    uint32_t            device = 0;
+    uint64_t            uid = 0;
 };
 
 class rpc_dispatcher {
@@ -850,6 +968,7 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
 }
 
 void rpc_dispatcher::work() {
+    rpc_profile profile(false);
     auto last_cmd = std::chrono::steady_clock::now();
     while (running) {
         rpc_msg_ptr msg_ptr;
@@ -868,10 +987,24 @@ void rpc_dispatcher::work() {
             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
             const bool trace = rpc_log_debug_level() >= 3;
+            if (profile.enabled()) {
+                profile.command(msg_ptr->cmd);
+                if (msg_ptr->cmd == RPC_CMD_SET_TENSOR) {
+                    profile.set_bytes = msg_ptr->input_size + msg_ptr->payload_size - sizeof(rpc_msg_set_tensor_req);
+                } else if (msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE) {
+                    profile.graph(*static_cast<const rpc_msg_graph_recompute_req *>(msg_ptr->input.get()));
+                }
+            }
             const auto t0 = std::chrono::steady_clock::now();
+            if (profile.enabled() && msg_ptr->cmd == RPC_CMD_SET_TENSOR) {
+                profile.start = t0;
+            }
             if (msg_ptr->output) {
                 bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
                 RPC_STATUS_ASSERT(status);
+                if (profile.enabled() && msg_ptr->cmd == RPC_CMD_GET_TENSOR) {
+                    profile.finish(rpc_profile::clock::now(), msg_ptr->output_size);
+                }
             } else {
                 bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
                 RPC_STATUS_ASSERT(status);
@@ -1616,6 +1749,8 @@ static bool rpc_check_node(const ggml_tensor * node) {
 
 class rpc_server {
 public:
+    rpc_profile profile{true};
+
     rpc_server(std::vector<ggml_backend_t> all_backends, const char * cache_dir)
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
@@ -2255,6 +2390,9 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
 
     response.resize(request.size, 0);
     ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
+    if (profile.enabled()) {
+        profile.finish(rpc_profile::clock::now(), response.size());
+    }
     return true;
 }
 
@@ -2376,6 +2514,10 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
 }
 
 bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+    if (profile.enabled()) {
+        profile.start = rpc_profile::clock::now();
+        profile.graph(request);
+    }
     uint32_t device = request.device;
     if (device >= backends.size()) {
         return false;
@@ -2387,7 +2529,12 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
     }
     ggml_cgraph * graph = it->second.graph;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
+    // Only synchronous backends such as CPU finish the graph inside this call.
+    const auto begin = profile.enabled() ? rpc_profile::clock::now() : rpc_profile::time_point{};
     ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+    if (profile.enabled()) {
+        profile.compute = rpc_profile::clock::now() - begin;
+    }
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
     return true;
 }
@@ -2829,6 +2976,9 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             break;
         }
         LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
+        if (server.profile.enabled()) {
+            server.profile.command(static_cast<rpc_cmd>(cmd));
+        }
         bool ok = false;
         try {
             switch (cmd) {
