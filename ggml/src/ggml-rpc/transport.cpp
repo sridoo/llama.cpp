@@ -11,6 +11,7 @@
 #else
 #  include <arpa/inet.h>
 #  include <sys/socket.h>
+#  include <sys/uio.h>
 #  include <sys/types.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <cerrno>
 
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
@@ -209,6 +211,7 @@ struct socket_t::impl {
     impl(sockfd_t fd, bool listen_side = false) : use_rdma(false), listen_side(listen_side), fd(fd) {}
     ~impl();
     bool send_data(const void * data, size_t size);
+		bool send_data_gather(const send_buffer_t * bufs, size_t count);
     bool recv_data(void * data, size_t size);
     bool flush();
     void get_caps(uint8_t * local_caps);
@@ -823,7 +826,120 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
         }
         bytes_sent += (size_t)n;
     }
-    return true;
+    return true; 
+}
+
+bool socket_t::impl::send_data_gather(const send_buffer_t * bufs, size_t count) {
+		LOG_DBG3("[%s] transport: %s, count: %zu\n", __func__, use_rdma ? "RDMA" : "TCP", count);
+
+#ifdef GGML_RPC_RDMA_APPLE
+		if (use_rdma) {
+				for (size_t i = 0; i < count; ++i) {
+						if (!send_data(bufs[i].data, bufs[i].size)) {
+								return false;
+						}
+				}
+				return true;
+		}
+#elif defined(GGML_RPC_RDMA)
+		if (use_rdma) {
+			  for (size_t i = 0; i < count; ++i) {
+						if (!send_data(bufs[i].data, bufs[i].size)) {
+								return false;
+						}
+				}
+				return true;
+		}
+#endif
+
+		size_t i = 0;
+#ifdef _WIN32
+		static constexpr size_t MAX_BUFS = std::numeric_limits<DWORD>::max();
+		static constexpr size_t cursor = 0;
+#else
+		static constexpr size_t MAX_BUFS = IOV_MAX;
+		size_t cursor = 0;
+#endif
+		while (i < count) {
+				const auto [bufs_end, tot_size] = [=]() {
+						size_t total_size = bufs[i].size - cursor, bufs_to_send_end = i + 1;
+						if (total_size <= MAX_CHUNK_SIZE) {
+								while (bufs_to_send_end < count && bufs_to_send_end - i < MAX_BUFS
+									  && bufs[bufs_to_send_end].size <= MAX_CHUNK_SIZE - total_size) {
+										total_size += bufs[bufs_to_send_end].size;
+										++bufs_to_send_end;
+								}
+						}
+						return std::pair<size_t, size_t>(bufs_to_send_end, total_size);
+				}();
+				const size_t bufs_to_send_count = bufs_end - i;
+				if(bufs_to_send_count == 1) {
+						// If only one buffer can be sent, fall back to send_data to avoid the overhead of gather.
+						if (!send_data((const char*)bufs[i].data + cursor, bufs[i].size - cursor)) {
+								return false;
+						}
+						i++;
+						continue;
+				}
+				constexpr size_t max_stack_buffers = 4;
+#ifdef _WIN32
+				// Fast, common case: use stack allocation for a small number of buffers.
+				WSABUF stack_bufs[max_stack_buffers] = {};
+				WSABUF * const buf_ptr = bufs_to_send_count <= max_stack_buffers ? stack_bufs : new WSABUF[bufs_to_send_count];
+				if (!buf_ptr) {
+						LOG_ERROR("send_data_gather failed to allocate WSABUF array\n");
+						return false;
+				}
+				for (size_t j = i, k = 0; j < bufs_end; ++j, ++k) {
+					buf_ptr[k].buf = const_cast<char*>(static_cast<const char*>(bufs[j].data));
+					buf_ptr[k].len = (u_long)bufs[j].size;
+				}
+
+				DWORD total_bytes = 0;
+				int result = WSASend(fd, buf_ptr, (DWORD)bufs_to_send_count, &total_bytes, 0, nullptr, nullptr);
+				if (buf_ptr != stack_bufs) {
+						delete[] buf_ptr;
+				}
+				if (result == SOCKET_ERROR) {
+						LOG_ERROR("send_data_gather failed: %d\n", WSAGetLastError());
+						return false;
+				}
+#else
+				// Fast, common case: use stack allocation for a small number of buffers.
+				struct iovec stack_bufs[max_stack_buffers] = {};
+				struct iovec * const buf_ptr = bufs_to_send_count <= max_stack_buffers ? stack_bufs : new struct iovec[bufs_to_send_count];
+				if (!buf_ptr) {
+						LOG_ERROR("send_data_gather failed to allocate iovec array\n");
+						return false;
+				}
+				for (size_t j = i, k = 0; j < bufs_end; ++j, ++k) {
+					buf_ptr[k].iov_base = const_cast<void*>(bufs[j].data);
+					buf_ptr[k].iov_len = bufs[j].size;
+				}
+				buf_ptr[0].iov_base = static_cast<char*>(buf_ptr[0].iov_base) + cursor;
+				buf_ptr[0].iov_len -= cursor;
+				ssize_t result = writev(fd, buf_ptr, (int)bufs_to_send_count);
+				if (buf_ptr != stack_bufs) {
+						delete[] buf_ptr;
+				}
+				if (result < 0) {
+						LOG_ERROR("send_data_gather failed: %s\n", strerror(errno));
+						return false;
+				}
+				// Look for the first buffer that was only partially sent and update the cursor accordingly.
+				if (result < tot_size) {
+						cursor += result;
+						while(cursor >= bufs[i].size) {
+								cursor -= bufs[i].size;
+								i++;
+						}
+						continue;
+				}
+				cursor = 0;
+#endif
+				i = bufs_end;
+		}
+		return true;
 }
 
 bool socket_t::impl::recv_data(void * data, size_t size) {
@@ -961,6 +1077,10 @@ socket_t::~socket_t() = default;
 
 bool socket_t::send_data(const void * data, size_t size) {
     return pimpl->send_data(data, size);
+}
+
+bool socket_t::send_data_gather(const send_buffer_t * bufs, size_t count) {
+		return pimpl->send_data_gather(bufs, count);
 }
 
 bool socket_t::recv_data(void * data, size_t size) {
