@@ -8,24 +8,31 @@
 #  endif
 #  include <windows.h>
 #  include <winsock2.h>
+#  include <limits>
 #else
 #  include <arpa/inet.h>
+#  include <limits.h>
 #  include <sys/socket.h>
+#  include <sys/uio.h>
 #  include <sys/types.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
 #  include <netdb.h>
 #  include <unistd.h>
 #endif
+#include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <optional>
+#include <utility>
+#include <tuple>
 
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
 #  include <array>
-#  include <cerrno>
 #  include <chrono>
 #  include <time.h>
 #  ifndef _WIN32
@@ -35,16 +42,21 @@
 #    include "transport-apple.h"
 #  else
 #    include <rdma/rdma_cma.h>
-#    include <cerrno>
 #  endif
 #endif // GGML_RPC_RDMA
 
 #ifdef _WIN32
 typedef SOCKET sockfd_t;
 using ssize_t = __int64;
+static constexpr size_t MAX_BUFFERS = std::numeric_limits<DWORD>::max();
+typedef WSABUF iovec_t;
 #else
 typedef int sockfd_t;
+static constexpr size_t MAX_BUFFERS = IOV_MAX;
+typedef struct iovec iovec_t;
 #endif
+static constexpr size_t MAX_CHUNK_SIZE = 1024ull * 1024ull * 1024ull; // 1 GiB
+static constexpr size_t MAX_STACK_BUFFERS = 4; // fast path: stack allocation for a small number of buffers
 
 #ifdef GGML_RPC_RDMA
 static constexpr size_t RDMA_GID_SIZE = 16;            // RoCE GID / IB GID is always 16 bytes
@@ -209,6 +221,7 @@ struct socket_t::impl {
     impl(sockfd_t fd, bool listen_side = false) : use_rdma(false), listen_side(listen_side), fd(fd) {}
     ~impl();
     bool send_data(const void * data, size_t size);
+    bool send_data_gather(const send_message * msgs, size_t num_msgs);
     bool recv_data(void * data, size_t size);
     bool flush();
     void get_caps(uint8_t * local_caps);
@@ -255,6 +268,50 @@ socket_t::impl::~impl() {
 #else
     if (fd >= 0) close(this->fd);
 #endif
+}
+
+struct send_cursor {
+    const send_message * msg;
+    size_t buf_idx;
+    size_t offset;
+};
+
+static std::tuple<size_t, size_t, send_cursor> next_msgs_cursor(
+    send_cursor & cursor, const send_message * msg_end, size_t max_chunk_size, size_t max_buffers
+) {
+    while (cursor.msg != msg_end && cursor.msg->count == 0) {
+        ++cursor.msg;
+    }
+    if (cursor.msg == msg_end) {
+        return {0, 0, cursor};
+    }
+
+    const send_message * msg = cursor.msg;
+    size_t total_size = msg->bufs[cursor.buf_idx].size - cursor.offset;
+    if (total_size > max_chunk_size) {
+        return {max_chunk_size, 1, {msg, cursor.buf_idx, cursor.offset + max_chunk_size}};
+    }
+
+    size_t next_buf_idx = cursor.buf_idx + 1, total_bufs = 1;
+    while (msg != msg_end) {
+        while (next_buf_idx < msg->count) {
+            ++total_bufs;
+            if (total_bufs > max_buffers) {
+                return {total_size, max_buffers, {msg, next_buf_idx, 0}};
+            }
+            const size_t available = max_chunk_size - total_size;
+            if (msg->bufs[next_buf_idx].size > available) {
+                return {max_chunk_size, total_bufs - (available ? 0 : 1), {msg, next_buf_idx, available}};
+            }
+            total_size += msg->bufs[next_buf_idx].size;
+            ++next_buf_idx;
+        }
+
+        ++msg;
+        next_buf_idx = 0;
+    }
+
+    return {total_size, total_bufs, {msg, next_buf_idx, 0}};
 }
 
 #ifdef GGML_RPC_RDMA
@@ -829,6 +886,148 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
     return true;
 }
 
+bool socket_t::impl::send_data_gather(const send_message * msgs, size_t num_msgs) {
+    if (rpc_log_debug_level() >= 3) {
+        size_t total_size = 0;
+        size_t total_bufs = 0;
+        for (size_t i = 0; i < num_msgs; ++i) {
+            const send_message & msg = msgs[i];
+            total_bufs += msg.count;
+            for (size_t j = 0; j < msg.count; ++j) {
+                total_size += msg.bufs[j].size;
+            }
+        }
+        LOG_DBG3("[%s] transport: %s, size: %s, messages: %zu, buffers: %zu\n", __func__, use_rdma ? "RDMA" : "TCP",
+                 rpc_log_format_size(total_size).c_str(), num_msgs, total_bufs);
+    }
+#ifdef GGML_RPC_RDMA
+    if (use_rdma) {
+        for (size_t i = 0; i < num_msgs; ++i) {
+            const send_message & msg = msgs[i];
+            for (size_t j = 0; j < msg.count; ++j) {
+                const send_buffer & buf = msg.bufs[j];
+#ifdef GGML_RPC_RDMA_APPLE
+                const bool ok = rdma->send(buf.data, buf.size);
+#else
+                const bool ok = rdma_send(buf.data, buf.size);
+#endif
+                if (!ok) {
+                    LOG_ERROR("RDMA send failed (message=%zu, buffer=%zu, size_to_send=%zu)\n", i, j, buf.size);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+#endif
+
+    static constexpr auto assign_iovec = [](iovec_t * buf_ptr, const void * data, size_t count) {
+#ifdef _WIN32
+        buf_ptr->buf = static_cast<CHAR *>(const_cast<void *>(data));
+        buf_ptr->len = (ULONG)(count);
+#else
+        buf_ptr->iov_base = const_cast<void *>(data);
+        buf_ptr->iov_len  = count;
+#endif
+    };
+
+    send_cursor cursor = { msgs, 0, 0 };
+    const send_message * msgs_end = msgs + num_msgs;
+    while (cursor.msg != msgs_end) try {
+        const auto [total_size, total_bufs, next_cursor] = next_msgs_cursor(cursor, msgs_end, MAX_CHUNK_SIZE, MAX_BUFFERS);
+        if (total_bufs == 0) {
+            return true;
+        }
+
+        const send_cursor start = cursor;
+        // Fast, common case: use stack allocation for a small number of buffers.
+        iovec_t stack_bufs[MAX_STACK_BUFFERS] = {};
+        iovec_t * buf_ptr = total_bufs <= MAX_STACK_BUFFERS ? stack_bufs : new iovec_t[total_bufs];
+
+        while (cursor.msg != next_cursor.msg) {
+            const send_buffer * bufs = cursor.msg->bufs;
+            while (cursor.buf_idx < cursor.msg->count) {
+                assign_iovec(buf_ptr, bufs[cursor.buf_idx].data, bufs[cursor.buf_idx].size);
+                ++cursor.buf_idx;
+                ++buf_ptr;
+            }
+            ++cursor.msg;
+            cursor.buf_idx = 0;
+        }
+
+        while (cursor.buf_idx < next_cursor.buf_idx) {
+            const send_buffer * bufs = cursor.msg->bufs;
+            assign_iovec(buf_ptr, bufs[cursor.buf_idx].data, bufs[cursor.buf_idx].size);
+            ++cursor.buf_idx;
+            ++buf_ptr;
+        }
+
+        if (next_cursor.offset) {
+            assign_iovec(buf_ptr, next_cursor.msg->bufs[next_cursor.buf_idx].data, next_cursor.offset);
+            ++buf_ptr;
+        }
+
+        buf_ptr -= total_bufs;
+#ifdef _WIN32
+        buf_ptr[0].buf = buf_ptr[0].buf + cursor.offset;
+        buf_ptr[0].len -= (ULONG)cursor.offset;
+
+        DWORD total_bytes = 0;
+        const int result = WSASend(fd, buf_ptr, (DWORD)total_bufs, &total_bytes, 0, nullptr, nullptr);
+        const int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
+        if (buf_ptr != stack_bufs) {
+            delete[] buf_ptr;
+        }
+        if (result == SOCKET_ERROR) {
+            LOG_ERROR("WSASend failed (message=%td, buffer=%zu, offset=%zu, buffers=%zu, size_to_send=%zu): %d\n",
+                      start.msg - msgs, start.buf_idx, start.offset, total_bufs, total_size, error);
+            return false;
+        }
+#else
+        buf_ptr[0].iov_base = static_cast<unsigned char *>(buf_ptr[0].iov_base) + cursor.offset;
+        buf_ptr[0].iov_len -= cursor.offset;
+
+        ssize_t result = writev(fd, buf_ptr, (int)total_bufs);
+        while (result < 0 && errno == EINTR) {
+            result = writev(fd, buf_ptr, (int)total_bufs);
+        }
+        const int error = result < 0 ? errno : 0;
+        if (buf_ptr != stack_bufs) {
+            delete[] buf_ptr;
+        }
+        if (result < 0) {
+            LOG_ERROR("writev failed (message=%td, buffer=%zu, offset=%zu, buffers=%zu, size_to_send=%zu): %s (%d)\n",
+                      start.msg - msgs, start.buf_idx, start.offset, total_bufs, total_size, strerror(error), error);
+            return false;
+        }
+        // Look for the first buffer that was only partially sent and update the offset accordingly.
+        if ((size_t)result < total_size) {
+            cursor = start;
+            cursor.offset += result;
+            for (;;) {
+                while (cursor.buf_idx < cursor.msg->count) {
+                    if (cursor.offset < cursor.msg->bufs[cursor.buf_idx].size) {
+                        goto LOOP_EXIT;
+                    }
+                    cursor.offset -= cursor.msg->bufs[cursor.buf_idx].size;
+                    cursor.buf_idx++;
+                }
+                ++cursor.msg;
+                cursor.buf_idx = 0;
+            }
+            LOOP_EXIT:
+            continue;
+        }
+#endif
+        cursor = next_cursor;
+    } catch (const std::bad_alloc &) {
+        LOG_ERROR("[%s] failed to allocate buffer array (message=%td, buffer=%zu, offset=%zu)\n",
+                  __func__, cursor.msg - msgs, cursor.buf_idx, cursor.offset);
+        return false;
+    }
+    return true;
+}
+
 bool socket_t::impl::recv_data(void * data, size_t size) {
     LOG_DBG3("[%s] transport: %s, size: %s\n", __func__, use_rdma ? "RDMA" : "TCP", rpc_log_format_size(size).c_str());
 #ifdef GGML_RPC_RDMA_APPLE
@@ -964,6 +1163,10 @@ socket_t::~socket_t() = default;
 
 bool socket_t::send_data(const void * data, size_t size) {
     return pimpl->send_data(data, size);
+}
+
+bool socket_t::send_data_gather(const send_message * msgs, size_t num_msgs) {
+    return pimpl->send_data_gather(msgs, num_msgs);
 }
 
 bool socket_t::recv_data(void * data, size_t size) {
