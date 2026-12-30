@@ -28,6 +28,7 @@
 #include <new>
 #include <optional>
 #include <utility>
+#include <tuple>
 
 #ifdef GGML_RPC_RDMA
 #  include <infiniband/verbs.h>
@@ -265,6 +266,27 @@ socket_t::impl::~impl() {
 #else
     if (fd >= 0) close(this->fd);
 #endif
+}
+
+static std::tuple<size_t, size_t, size_t> bufs_to_send(
+  const send_buffer_t * bufs, size_t count, size_t i, size_t offset, 
+  size_t max_chunk_size, size_t max_buffers
+) {
+    size_t total_size = bufs[i].size - offset;
+    if (total_size > max_chunk_size) {
+        return {i, max_chunk_size, offset + max_chunk_size};
+    }
+
+    size_t next = i + 1;
+    while (next < count && next - i < max_buffers) {
+        const size_t available = max_chunk_size - total_size;
+        if (bufs[next].size > available) {
+            return {next, max_chunk_size, available};
+        }
+        total_size += bufs[next].size;
+        ++next;
+    }
+    return {next, total_size, 0};
 }
 
 #ifdef GGML_RPC_RDMA
@@ -867,35 +889,23 @@ bool socket_t::impl::send_data_gather(const send_buffer_t * bufs, size_t count) 
 
     size_t i = 0, offset = 0;
     while (i < count) try {
-        const auto [bufs_end, tot_size] = [bufs, count, i, offset]() {
-            size_t total_size = bufs[i].size - offset, bufs_to_send_end = i + 1;
-            if (total_size <= MAX_CHUNK_SIZE) {
-                while (bufs_to_send_end < count && bufs_to_send_end - i < MAX_BUFFERS
-                    && bufs[bufs_to_send_end].size <= MAX_CHUNK_SIZE - total_size) {
-                    total_size += bufs[bufs_to_send_end].size;
-                    ++bufs_to_send_end;
-                }
-            }
-            return std::pair<size_t, size_t>(bufs_to_send_end, total_size);
-        }();
-        const size_t bufs_to_send_count = bufs_end - i;
-        if (bufs_to_send_count == 1) {
-            // If only one buffer can be sent, fall back to send_data to avoid the overhead of gather.
-            if (!send_data((const char *)bufs[i].data + offset, bufs[i].size - offset)) {
-                return false;
-            }
-            offset = 0;
-            i++;
-            continue;
-        }
+        const auto [next_buf, tot_size, next_offset]
+            = bufs_to_send(bufs, count, i, offset, MAX_CHUNK_SIZE, MAX_BUFFERS);
+        const size_t bufs_to_send_count = next_buf - i + (next_offset? 1 : 0);
 #ifdef _WIN32
         // Fast, common case: use stack allocation for a small number of buffers.
         WSABUF stack_bufs[MAX_STACK_BUFFERS] = {};
         WSABUF * const buf_ptr = bufs_to_send_count <= MAX_STACK_BUFFERS ? stack_bufs : new WSABUF[bufs_to_send_count];
-        for (size_t j = i, k = 0; j < bufs_end; ++j, ++k) {
+        for (size_t j = i, k = 0; j < next_buf; ++j, ++k) {
             buf_ptr[k].buf = static_cast<CHAR *>(bufs[j].data);
             buf_ptr[k].len = (ULONG)bufs[j].size;
         }
+        if (next_offset) {
+            buf_ptr[bufs_to_send_count - 1].buf = static_cast<CHAR *>(bufs[next_buf].data);
+            buf_ptr[bufs_to_send_count - 1].len = (ULONG)(next_offset);
+        }
+        buf_ptr[0].buf = static_cast<CHAR *>(buf_ptr[0].buf) + offset;
+        buf_ptr[0].len -= (ULONG)offset;
 
         DWORD total_bytes = 0;
         const int result = WSASend(fd, buf_ptr, (DWORD)bufs_to_send_count, &total_bytes, 0, nullptr, nullptr);
@@ -912,9 +922,13 @@ bool socket_t::impl::send_data_gather(const send_buffer_t * bufs, size_t count) 
         // Fast, common case: use stack allocation for a small number of buffers.
         struct iovec stack_bufs[MAX_STACK_BUFFERS] = {};
         struct iovec * const buf_ptr = bufs_to_send_count <= MAX_STACK_BUFFERS ? stack_bufs : new iovec[bufs_to_send_count];
-        for (size_t j = i, k = 0; j < bufs_end; ++j, ++k) {
+        for (size_t j = i, k = 0; j < next_buf; ++j, ++k) {
             buf_ptr[k].iov_base = bufs[j].data;
             buf_ptr[k].iov_len = bufs[j].size;
+        }
+        if (next_offset) {
+            buf_ptr[bufs_to_send_count - 1].iov_base = bufs[next_buf].data;
+            buf_ptr[bufs_to_send_count - 1].iov_len = next_offset;
         }
         buf_ptr[0].iov_base = static_cast<char *>(buf_ptr[0].iov_base) + offset;
         buf_ptr[0].iov_len -= offset;
@@ -941,9 +955,9 @@ bool socket_t::impl::send_data_gather(const send_buffer_t * bufs, size_t count) 
             }
             continue;
         }
-        offset = 0;
 #endif
-        i = bufs_end;
+        offset = next_offset;
+        i = next_buf;
     } catch (const std::bad_alloc &) {
         LOG_ERROR("[%s] failed to allocate buffer array\n", __func__);
         return false;
