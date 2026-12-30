@@ -49,9 +49,11 @@
 typedef SOCKET sockfd_t;
 using ssize_t = __int64;
 static constexpr size_t MAX_BUFFERS = std::numeric_limits<DWORD>::max();
+typedef WSABUF iovec_t;
 #else
 typedef int sockfd_t;
 static constexpr size_t MAX_BUFFERS = IOV_MAX;
+typedef struct iovec iovec_t;
 #endif
 static constexpr size_t MAX_CHUNK_SIZE = 1024ull * 1024ull * 1024ull; // 1 GiB
 static constexpr size_t MAX_STACK_BUFFERS = 4; // fast path: stack allocation for a small number of buffers
@@ -219,7 +221,7 @@ struct socket_t::impl {
     impl(sockfd_t fd, bool listen_side = false) : use_rdma(false), listen_side(listen_side), fd(fd) {}
     ~impl();
     bool send_data(const void * data, size_t size);
-    bool send_data_gather(const send_buffer_t * bufs, size_t count);
+    bool send_data_gather(const send_buffer_list_t& bufs);
     bool recv_data(void * data, size_t size);
     bool flush();
     void get_caps(uint8_t * local_caps);
@@ -268,25 +270,50 @@ socket_t::impl::~impl() {
 #endif
 }
 
-static std::tuple<size_t, size_t, size_t> bufs_to_send(
-  const send_buffer_t * bufs, size_t count, size_t i, size_t offset, 
-  size_t max_chunk_size, size_t max_buffers
+struct buf_list_cursor_t {
+    const send_buffer_list_t * buf_list_it;
+    size_t buf_idx;
+    size_t offset;
+};
+
+static std::tuple<size_t, size_t, buf_list_cursor_t> bufs_to_send(
+    buf_list_cursor_t & cursor, size_t max_chunk_size, size_t max_buffers
 ) {
-    size_t total_size = bufs[i].size - offset;
-    if (total_size > max_chunk_size) {
-        return {i, max_chunk_size, offset + max_chunk_size};
+    while (cursor.buf_list_it && cursor.buf_list_it->count == 0) {
+        cursor = {cursor.buf_list_it->next, 0, 0};
+    }
+    if (!cursor.buf_list_it) {
+        return {0, 0, cursor};
     }
 
-    size_t next = i + 1;
-    while (next < count && next - i < max_buffers) {
-        const size_t available = max_chunk_size - total_size;
-        if (bufs[next].size > available) {
-            return {next, max_chunk_size, available};
-        }
-        total_size += bufs[next].size;
-        ++next;
+    const send_buffer_list_t * buf_list = cursor.buf_list_it;
+    GGML_ASSERT(cursor.buf_idx < buf_list->count);
+
+    size_t total_size = buf_list->bufs[cursor.buf_idx].size - cursor.offset;
+    if (total_size > max_chunk_size) {
+        return {max_chunk_size, 1, {buf_list, cursor.buf_idx, cursor.offset + max_chunk_size}};
     }
-    return {next, total_size, 0};
+
+    size_t next_buf_idx = cursor.buf_idx + 1, total_bufs = 1;
+    while (buf_list) {
+        while (next_buf_idx < buf_list->count) {
+            ++total_bufs;
+            if (total_bufs > max_buffers) {
+                return {total_size, max_buffers, {buf_list, next_buf_idx, 0}};
+            }
+            const size_t available = max_chunk_size - total_size;
+            if (buf_list->bufs[next_buf_idx].size > available) {
+                return {max_chunk_size, total_bufs - (available ? 0 : 1), {buf_list, next_buf_idx, available}};
+            }
+            total_size += buf_list->bufs[next_buf_idx].size;
+            ++next_buf_idx;
+        }
+
+        buf_list = buf_list->next;
+        next_buf_idx = 0;
+    }
+
+    return {total_size, total_bufs, {buf_list, next_buf_idx, 0}};
 }
 
 #ifdef GGML_RPC_RDMA
@@ -858,108 +885,153 @@ bool socket_t::impl::send_data(const void * data, size_t size) {
     return true;
 }
 
-bool socket_t::impl::send_data_gather(const send_buffer_t * bufs, size_t count) {
+bool socket_t::impl::send_data_gather(const send_buffer_list_t& buf_list) {
     if (rpc_log_debug_level() >= 3) {
         size_t total_size = 0;
-        for (size_t i = 0; i < count; ++i) {
-            total_size += bufs[i].size;
+        size_t total_bufs = 0;
+        size_t total_lists = 0;
+        for (const auto * list = &buf_list; list; list = list->next) {
+            ++total_lists;
+            total_bufs += list->count;
+            for (size_t i = 0; i < list->count; ++i) {
+                total_size += list->bufs[i].size;
+            }
         }
-        LOG_DBG3("[%s] transport: %s, size: %s, count: %zu\n", __func__, use_rdma ? "RDMA" : "TCP",
-                 rpc_log_format_size(total_size).c_str(), count);
+        LOG_DBG3("[%s] transport: %s, size: %s, count: %zu, lists: %zu\n", __func__, use_rdma ? "RDMA" : "TCP",
+                 rpc_log_format_size(total_size).c_str(), total_bufs, total_lists);
     }
 #ifdef GGML_RPC_RDMA_APPLE
     if (use_rdma) {
-        for (size_t i = 0; i < count; ++i) {
-            if (!send_data(bufs[i].data, bufs[i].size)) {
-                return false;
+        for (const send_buffer_list_t * list = &buf_list; list; list = list->next) {
+            for (size_t i = 0; i < list->count; ++i) {
+                if (!rdma->send(list->bufs[i].data, list->bufs[i].size)) {
+                    return false;
+                }
             }
         }
         return true;
     }
 #elif defined(GGML_RPC_RDMA)
     if (use_rdma) {
-        for (size_t i = 0; i < count; ++i) {
-            if (!send_data(bufs[i].data, bufs[i].size)) {
-                return false;
+        for (const send_buffer_list_t * list = &buf_list; list; list = list->next) {
+            for (size_t i = 0; i < list->count; ++i) {
+                if (!rdma_send(list->bufs[i].data, list->bufs[i].size)) {
+                    return false;
+                }
             }
         }
         return true;
     }
 #endif
 
-    size_t i = 0, offset = 0;
-    while (i < count) try {
-        const auto [next_buf, tot_size, next_offset]
-            = bufs_to_send(bufs, count, i, offset, MAX_CHUNK_SIZE, MAX_BUFFERS);
-        const size_t bufs_to_send_count = next_buf - i + (next_offset? 1 : 0);
+    const auto list_index = [&buf_list](const send_buffer_list_t * target) {
+        size_t idx = 0;
+        for (const auto * list = &buf_list; list != target; list = list->next) {
+            ++idx;
+        }
+        return idx;
+    };
+    static constexpr auto assign_iovec = [](iovec_t * buf_ptr, const void * data, size_t count) {
 #ifdef _WIN32
+        buf_ptr->buf = static_cast<CHAR *>(const_cast<void *>(data));
+        buf_ptr->len = (ULONG)(count);
+#else
+        buf_ptr->iov_base = const_cast<void *>(data);
+        buf_ptr->iov_len  = count;
+#endif
+    };
+
+    buf_list_cursor_t cursor = { &buf_list, 0, 0 };
+    while (cursor.buf_list_it) try {
+        const auto [tot_size, total_bufs, next_cursor] = bufs_to_send(cursor, MAX_CHUNK_SIZE, MAX_BUFFERS);
+        if (total_bufs == 0) {
+            return true;
+        }
+
+        const buf_list_cursor_t start = cursor;
         // Fast, common case: use stack allocation for a small number of buffers.
-        WSABUF stack_bufs[MAX_STACK_BUFFERS] = {};
-        WSABUF * const buf_ptr = bufs_to_send_count <= MAX_STACK_BUFFERS ? stack_bufs : new WSABUF[bufs_to_send_count];
-        for (size_t j = i, k = 0; j < next_buf; ++j, ++k) {
-            buf_ptr[k].buf = static_cast<CHAR *>(bufs[j].data);
-            buf_ptr[k].len = (ULONG)bufs[j].size;
+        iovec_t stack_bufs[MAX_STACK_BUFFERS] = {};
+        iovec_t * buf_ptr = total_bufs <= MAX_STACK_BUFFERS ? stack_bufs : new iovec_t[total_bufs];
+
+        while (cursor.buf_list_it != next_cursor.buf_list_it) {
+            const send_buffer_t * bufs = cursor.buf_list_it->bufs;
+            while (cursor.buf_idx < cursor.buf_list_it->count) {
+                assign_iovec(buf_ptr, bufs[cursor.buf_idx].data, bufs[cursor.buf_idx].size);
+                ++cursor.buf_idx;
+                ++buf_ptr;
+            }
+            cursor.buf_list_it = cursor.buf_list_it->next;
+            cursor.buf_idx = 0;
         }
-        if (next_offset) {
-            buf_ptr[bufs_to_send_count - 1].buf = static_cast<CHAR *>(bufs[next_buf].data);
-            buf_ptr[bufs_to_send_count - 1].len = (ULONG)(next_offset);
+
+        while (cursor.buf_idx < next_cursor.buf_idx) {
+            const send_buffer_t * bufs = cursor.buf_list_it->bufs;
+            assign_iovec(buf_ptr, bufs[cursor.buf_idx].data, bufs[cursor.buf_idx].size);
+            ++cursor.buf_idx;
+            ++buf_ptr;
         }
-        buf_ptr[0].buf = static_cast<CHAR *>(buf_ptr[0].buf) + offset;
-        buf_ptr[0].len -= (ULONG)offset;
+
+        if (next_cursor.offset) {
+            assign_iovec(buf_ptr, next_cursor.buf_list_it->bufs[next_cursor.buf_idx].data, next_cursor.offset);
+            ++buf_ptr;
+        }
+
+        buf_ptr -= total_bufs;
+#ifdef _WIN32
+        buf_ptr[0].buf = buf_ptr[0].buf + cursor.offset;
+        buf_ptr[0].len -= (ULONG)cursor.offset;
 
         DWORD total_bytes = 0;
-        const int result = WSASend(fd, buf_ptr, (DWORD)bufs_to_send_count, &total_bytes, 0, nullptr, nullptr);
+        const int result = WSASend(fd, buf_ptr, (DWORD)total_bufs, &total_bytes, 0, nullptr, nullptr);
         const int error = result == SOCKET_ERROR ? WSAGetLastError() : 0;
         if (buf_ptr != stack_bufs) {
             delete[] buf_ptr;
         }
         if (result == SOCKET_ERROR) {
-            LOG_ERROR("WSASend failed (buffer=%zu, offset=%zu, count=%zu, size_to_send=%zu): %d\n",
-                      i, offset, bufs_to_send_count, tot_size, error);
+            LOG_ERROR("WSASend failed (list=%zu, buffer=%zu, offset=%zu, count=%zu, size_to_send=%zu): %d\n",
+                      list_index(start.buf_list_it), start.buf_idx, start.offset, total_bufs, tot_size, error);
             return false;
         }
 #else
-        // Fast, common case: use stack allocation for a small number of buffers.
-        struct iovec stack_bufs[MAX_STACK_BUFFERS] = {};
-        struct iovec * const buf_ptr = bufs_to_send_count <= MAX_STACK_BUFFERS ? stack_bufs : new iovec[bufs_to_send_count];
-        for (size_t j = i, k = 0; j < next_buf; ++j, ++k) {
-            buf_ptr[k].iov_base = bufs[j].data;
-            buf_ptr[k].iov_len = bufs[j].size;
-        }
-        if (next_offset) {
-            buf_ptr[bufs_to_send_count - 1].iov_base = bufs[next_buf].data;
-            buf_ptr[bufs_to_send_count - 1].iov_len = next_offset;
-        }
-        buf_ptr[0].iov_base = static_cast<char *>(buf_ptr[0].iov_base) + offset;
-        buf_ptr[0].iov_len -= offset;
+        buf_ptr[0].iov_base = static_cast<unsigned char *>(buf_ptr[0].iov_base) + cursor.offset;
+        buf_ptr[0].iov_len -= cursor.offset;
 
-        ssize_t result = writev(fd, buf_ptr, (int)bufs_to_send_count);
+        ssize_t result = writev(fd, buf_ptr, (int)total_bufs);
         while (result < 0 && errno == EINTR) {
-            result = writev(fd, buf_ptr, (int)bufs_to_send_count);
+            result = writev(fd, buf_ptr, (int)total_bufs);
         }
         const int error = result < 0 ? errno : 0;
         if (buf_ptr != stack_bufs) {
             delete[] buf_ptr;
         }
         if (result < 0) {
-            LOG_ERROR("writev failed (buffer=%zu, offset=%zu, count=%zu, size_to_send=%zu): %s\n",
-                      i, offset, bufs_to_send_count, tot_size, strerror(error));
+            LOG_ERROR("writev failed (list=%zu, buffer=%zu, offset=%zu, count=%zu, size_to_send=%zu): %s (%d)\n",
+                      list_index(start.buf_list_it), start.buf_idx, start.offset, total_bufs, tot_size, strerror(error), error);
             return false;
         }
         // Look for the first buffer that was only partially sent and update the offset accordingly.
         if ((size_t)result < tot_size) {
-            offset += result;
-            while (offset >= bufs[i].size) {
-                offset -= bufs[i].size;
-                i++;
+            cursor = start;
+            cursor.offset += result;
+            for (;;) {
+                while (cursor.buf_idx < cursor.buf_list_it->count) {
+                    if (cursor.offset < cursor.buf_list_it->bufs[cursor.buf_idx].size) {
+                      goto LOOP_EXIT;
+                    }
+                    cursor.offset -= cursor.buf_list_it->bufs[cursor.buf_idx].size;
+                    cursor.buf_idx++;
+                }
+                cursor.buf_list_it = cursor.buf_list_it->next;
+                cursor.buf_idx = 0;
             }
+            LOOP_EXIT:
             continue;
         }
 #endif
-        offset = next_offset;
-        i = next_buf;
+        cursor = next_cursor;
     } catch (const std::bad_alloc &) {
-        LOG_ERROR("[%s] failed to allocate buffer array\n", __func__);
+        LOG_ERROR("[%s] failed to allocate buffer array (list=%zu, buffer=%zu, offset=%zu)\n",
+                  __func__, list_index(cursor.buf_list_it), cursor.buf_idx, cursor.offset);
         return false;
     }
     return true;
@@ -1102,8 +1174,8 @@ bool socket_t::send_data(const void * data, size_t size) {
     return pimpl->send_data(data, size);
 }
 
-bool socket_t::send_data_gather(const send_buffer_t * bufs, size_t count) {
-    return pimpl->send_data_gather(bufs, count);
+bool socket_t::send_data_gather(const send_buffer_list_t& bufs) {
+    return pimpl->send_data_gather(bufs);
 }
 
 bool socket_t::recv_data(void * data, size_t size) {

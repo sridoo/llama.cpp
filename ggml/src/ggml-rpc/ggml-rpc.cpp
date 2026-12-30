@@ -476,9 +476,10 @@ struct rpc_reader {
 static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
     const send_buffer_t bufs[] = {
         {&msg_size, sizeof(msg_size)},
-        {  const_cast<void *>(msg), msg_size}
+        {msg, msg_size}
     };
-    if (!sock->send_data_gather(bufs, sizeof(bufs) / sizeof(bufs[0]))) {
+    const send_buffer_list_t cursor = { bufs, sizeof(bufs) / sizeof(bufs[0]), nullptr };
+    if (!sock->send_data_gather(cursor)) {
         return false;
     }
     return sock->flush();
@@ -535,11 +536,12 @@ static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void *
     const send_buffer_t bufs[] = {
         {&cmd_byte, sizeof(cmd_byte)},
         {&request_size, sizeof(request_size)},
-        {  const_cast<void *>(input), input_size},
-        {  const_cast<void *>(payload), payload_size}
+        {input, input_size},
+        {payload, payload_size}
     };
 
-    if (!sock->send_data_gather(bufs, sizeof(bufs) / sizeof(bufs[0]))) {
+    const send_buffer_list_t cursor = { bufs, sizeof(bufs) / sizeof(bufs[0]), nullptr };
+    if (!sock->send_data_gather(cursor)) {
         return false;
     }
     return sock->flush();

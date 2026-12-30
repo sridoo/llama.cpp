@@ -10,15 +10,21 @@ typedef std::shared_ptr<socket_t> socket_ptr;
 static constexpr size_t RPC_CONN_CAPS_SIZE = 24;
 
 struct send_buffer_t {
-    void * data;
+    const void * data;
     size_t size;
+};
+
+struct send_buffer_list_t {
+    const send_buffer_t * bufs;
+    size_t count;
+    const send_buffer_list_t * next;
 };
 
 struct socket_t {
     ~socket_t();
 
     bool send_data(const void * data, size_t size);
-    bool send_data_gather(const send_buffer_t * bufs, size_t count);
+    bool send_data_gather(const send_buffer_list_t& bufs);
     bool recv_data(void * data, size_t size);
     // Must be called at every message boundary: the RDMA transport coalesces
     // writes into fixed-size frames and posts the trailing partial frame only
